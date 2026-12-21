@@ -35,7 +35,7 @@ Pygments==2.21.0
 pyspellchecker==0.9.1
 python-dotenv==1.2.4
 python-multipart==0.0.34
-PyYAML==6.0.4
+PyYAML==6.0.5
 rich==15.0.0
 starlette==1.10.0
 typing-inspection==0.4.5
