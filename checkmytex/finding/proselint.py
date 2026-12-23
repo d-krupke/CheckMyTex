@@ -1,119 +1,121 @@
+"""Proselint checker: writing-style advice on the detexed text.
+
+Requires proselint >= 0.16, which replaced `proselint.tools.lint` with
+`LintFile(...).lint(config)` and renamed most checks (so whitelist entries
+written for older versions no longer match).
+
+Which checks run: proselint's defaults, adjusted by `LATEX_CHECK_OVERRIDES`,
+adjusted by the `checks` argument of `Proselint`. Keys are check paths or
+prefixes (see `proselint.checks`); a prefix such as "typography" covers every
+check below it, and a more specific key beats a less specific one. Unknown
+keys raise ValueError.
+
+proselint keeps its checks and the active settings in one process-wide
+registry, so registering and linting share a lock (the web app analyses in
+parallel threads).
+"""
+
+import threading
 import typing
 
-import proselint.tools
+from proselint.checks import __register__ as _proselint_checks
+from proselint.config import DEFAULT, Config
+from proselint.registry import CheckRegistry
+from proselint.tools import LintFile, LintResult
 
 from checkmytex.latex_document import LatexDocument
 
 from .abstract_checker import Checker
 from .problem import Problem
 
-_proselint_config = {
-    "max_errors": 5000,
-    "checks": {
-        "airlinese.misc": True,
-        "annotations.misc": True,
-        "archaism.misc": True,
-        "cliches.hell": True,
-        "cliches.misc": True,
-        "consistency.spacing": False,  # LaTeX does not care about spacing.
-        "consistency.spelling": True,
-        "corporate_speak.misc": True,
-        "cursing.filth": True,
-        "cursing.nfl": False,
-        "cursing.nword": True,
-        "dates_times.am_pm": True,
-        "dates_times.dates": True,
-        "hedging.misc": True,
-        "hyperbole.misc": True,
-        "jargon.misc": True,
-        "lexical_illusions.misc": True,
-        "lgbtq.offensive_terms": True,
-        "lgbtq.terms": True,
-        "links.broken": False,
-        "malapropisms.misc": True,
-        "misc.apologizing": True,
-        "misc.back_formations": True,
-        "misc.bureaucratese": True,
-        "misc.but": True,
-        "misc.capitalization": True,
-        "misc.chatspeak": True,
-        "misc.commercialese": True,
-        "misc.composition": True,
-        "misc.currency": True,
-        "misc.debased": True,
-        "misc.false_plurals": True,
-        "misc.illogic": True,
-        "misc.inferior_superior": True,
-        "misc.institution_name": True,
-        "misc.latin": True,
-        "misc.many_a": True,
-        "misc.metaconcepts": True,
-        "misc.metadiscourse": True,
-        "misc.narcissism": True,
-        "misc.not_guilty": True,
-        "misc.phrasal_adjectives": True,
-        "misc.preferred_forms": True,
-        "misc.pretension": True,
-        "misc.professions": True,
-        "misc.punctuation": True,
-        "misc.scare_quotes": True,
-        "misc.suddenly": True,
-        "misc.tense_present": True,
-        "misc.waxed": True,
-        "misc.whence": True,
-        "mixed_metaphors.misc": True,
-        "mondegreens.misc": True,
-        "needless_variants.misc": True,
-        "nonwords.misc": True,
-        "oxymorons.misc": True,
-        "psychology.misc": True,
-        "redundancy.misc": True,
-        "redundancy.ras_syndrome": True,
-        "skunked_terms.misc": True,
-        "spelling.able_atable": True,
-        "spelling.able_ible": True,
-        "spelling.athletes": True,
-        "spelling.em_im_en_in": True,
-        "spelling.er_or": True,
-        "spelling.in_un": True,
-        "spelling.misc": True,
-        "security.credit_card": True,
-        "security.password": True,
-        "sexism.misc": True,
-        "terms.animal_adjectives": True,
-        "terms.denizen_labels": True,
-        "terms.eponymous_adjectives": True,
-        "terms.venery": True,
-        "typography.diacritical_marks": True,
-        "typography.exclamation": True,
-        "typography.symbols": True,
-        "uncomparables.misc": True,
-        "weasel_words.misc": True,
-        "weasel_words.very": True,
-    },
+# Checks that make no sense on text that comes out of LaTeX.
+LATEX_CHECK_OVERRIDES: dict[str, bool] = {
+    # LaTeX normalizes whitespace, so spacing after a period never shows.
+    "typography.punctuation.spacing": False,
+    "typography.symbols.sentence_spacing": False,
 }
+
+# proselint caps results before sorting them, so a cap that is ever reached
+# drops findings by check order, not by position. Keep it out of reach.
+_MAX_ERRORS = 1_000_000
+
+# LintFile pads the text with one newline on each side before linting, so
+# every reported span is shifted by this much.
+_PADDING = 1
+
+_proselint_lock = threading.Lock()
+
+_KNOWN_PATHS = frozenset(check.path for check in _proselint_checks)
+
+
+def _is_known_key(key: str) -> bool:
+    """A key is a full check path or a prefix of whole path segments."""
+    return any(path == key or path.startswith(f"{key}.") for path in _KNOWN_PATHS)
+
+
+def build_config(overrides: dict[str, bool] | None = None) -> Config:
+    """Merge proselint's defaults, the LaTeX overrides and `overrides`.
+
+    Later sources win for equal keys; proselint then needs the keys ordered
+    from most to least specific, as it takes the first matching prefix.
+    """
+    unknown = sorted(key for key in overrides or {} if not _is_known_key(key))
+    if unknown:
+        msg = f"Unknown proselint checks (since 0.16?): {unknown}"
+        raise ValueError(msg)
+    checks = DEFAULT["checks"] | LATEX_CHECK_OVERRIDES | (overrides or {})
+    by_specificity = sorted(checks.items(), key=lambda kv: -kv[0].count("."))
+    return Config(max_errors=_MAX_ERRORS, checks=dict(by_specificity))
+
+
+def _lint(text: str, config: Config) -> list[LintResult]:
+    """Lint `text`, holding the lock for the whole shared-registry access.
+
+    proselint's own CLI registers its checks; as a library we must. The
+    registry may already hold checks from elsewhere, so add only what is
+    missing. `lint` stores `config` on the registry while it filters checks,
+    so parallel calls with different configs must not overlap.
+    """
+    with _proselint_lock:
+        registry = CheckRegistry()
+        present = {id(check) for check in registry.checks}
+        missing = tuple(c for c in _proselint_checks if id(c) not in present)
+        if missing:
+            registry.register_many(missing)
+        return LintFile("<checkmytex>", text).lint(config)
 
 
 class Proselint(Checker):
+    def __init__(
+        self, log: typing.Callable = print, *, checks: dict[str, bool] | None = None
+    ):
+        """`checks` enables (True) or disables (False) checks by path or prefix,
+        on top of proselint's defaults and `LATEX_CHECK_OVERRIDES`."""
+        super().__init__(log)
+        self._config = build_config(checks)
+
     def check(self, document: LatexDocument) -> typing.Iterable[Problem]:
         self.log("Running proselint...")
         text = document.get_text()
-        suggestions = proselint.tools.lint(text, config=_proselint_config)
-        for suggestion in suggestions:
-            rule = suggestion[0]
-            message = suggestion[1]
-            origin = document.get_simplified_origin_of_text(
-                suggestion[4], suggestion[4] + suggestion[6]
-            )
+        if not text.strip():
+            # proselint treats empty content as "read the file instead".
+            return
+        results = _lint(text, self._config)
+        self.log(f"Proselint found {len(results)} problems.")
+        for result in results:
+            check = result.check_result
+            begin, end = (max(0, min(len(text), pos - _PADDING)) for pos in check.span)
+            origin = document.get_simplified_origin_of_text(begin, end)
             context = document.get_source_context(origin)
-            severity = suggestion[7]
-            replacements = suggestion[8]
+            message = check.message
+            if check.replacements:
+                message += f" Suggestion: {check.replacements}"
             yield Problem(
                 origin,
-                f"{severity}: {message} Suggestion: {replacements}",
+                message,
                 context=context,
-                long_id=f"{rule}: {context}",
-                rule=rule,
+                long_id=f"{check.check_path}: {context}",
+                rule=check.check_path,
                 tool="Proselint",
             )
 

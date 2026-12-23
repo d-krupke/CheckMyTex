@@ -3,7 +3,7 @@
 # All dependencies are managed in pyproject.toml
 
 flachtex>=0.3.13
-proselint>=0.13.0
+proselint>=0.16.0
 pyspellchecker>=0.7.2
 rich>=12.5.1
 yalafi>=1.3.0
