@@ -7,8 +7,10 @@ production.
 """
 
 import contextlib
+import sys
 import threading
 
+import pytest
 from checkmytex.finding import Proselint
 from checkmytex.latex_document.parser import LatexParser
 from flachtex import FileFinder
@@ -103,13 +105,39 @@ def test_checks_can_be_disabled_by_prefix():
     assert not [p for p in problems if p.rule.startswith("uncomparables")]
 
 
+SPACED_TEXT = "The algorithm runs in linear time.   It is fast."
+
+
 def test_checks_can_be_enabled_by_override():
     """Checks proselint disables by default (here: `restricted`) can be
-    switched on; overriding must also leave the LaTeX defaults in place."""
+    switched on, and doing so keeps the LaTeX overrides (no spacing checks)."""
     checker = Proselint(checks={"restricted.elementary": True})
-    _, problems = _check("The algorithm runs in linear time.", checker)
+    _, problems = _check(SPACED_TEXT, checker)
     assert [p for p in problems if p.rule == "restricted.elementary"]
     assert not [p for p in problems if "spacing" in p.rule]
+
+
+def test_user_override_beats_latex_override():
+    """Control for the test above: the spaced text does trigger a spacing
+    check once the user explicitly re-enables it."""
+    checker = Proselint(checks={"typography.symbols.sentence_spacing": True})
+    _, problems = _check(SPACED_TEXT, checker)
+    assert [p for p in problems if p.rule == "typography.symbols.sentence_spacing"]
+
+
+@pytest.mark.parametrize("key", ["uncomparables.misc", "uncomparable", "typo"])
+def test_unknown_check_names_are_rejected(key):
+    """Check names from before proselint 0.16, typos, and partial path
+    segments would otherwise be ignored silently."""
+    with pytest.raises(ValueError, match=key):
+        Proselint(checks={key: False})
+
+
+def test_log_can_still_be_passed_positionally():
+    """`Proselint(log)` worked before `checks` existed and must keep working."""
+    messages: list[str] = []
+    _check("This is a very unique idea.", Proselint(messages.append))
+    assert "Running proselint..." in messages
 
 
 def test_registers_checks_into_a_registry_that_holds_other_checks():
@@ -122,24 +150,63 @@ def test_registers_checks_into_a_registry_that_holds_other_checks():
         assert len(checks) == len(proselint_checks) + 1
 
 
+def _run_in_threads(target, n_threads: int) -> None:
+    """Start `target(i)` in `n_threads` threads at once; re-raise the first
+    exception (exceptions in threads do not reach pytest on their own)."""
+    barrier = threading.Barrier(n_threads)
+    errors: list[BaseException] = []
+
+    def run(i: int):
+        try:
+            barrier.wait()
+            target(i)
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(n_threads)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise errors[0]
+
+
 def test_concurrent_first_runs_register_checks_once():
     """The web app runs analyses in worker threads. Several first runs at once
     must not register proselint's checks more than once (which would report
     every problem repeatedly for the rest of the process)."""
     document = _document("This is a very unique idea.")
     n_threads = 8
-    barrier = threading.Barrier(n_threads)
     counts: list[int] = []
 
-    def run():
-        barrier.wait()
-        counts.append(len(list(Proselint().check(document))))
-
     with _isolated_registry() as checks:
-        threads = [threading.Thread(target=run) for _ in range(n_threads)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        _run_in_threads(
+            lambda _: counts.append(len(list(Proselint().check(document)))), n_threads
+        )
         assert len(checks) == len(proselint_checks)
+    assert len(counts) == n_threads
+    assert counts[0] > 0
     assert len(set(counts)) == 1
+
+
+def test_parallel_runs_with_different_settings_do_not_mix():
+    """proselint keeps the active check settings on its shared registry while
+    linting. Parallel runs with different settings must each get their own."""
+    document = _document("This is a very unique idea.")
+    default, without = Proselint(), Proselint(checks={"uncomparables": False})
+
+    def run(i: int):
+        checker = default if i % 2 else without
+        for _ in range(20):
+            rules = {p.rule for p in checker.check(document)}
+            assert ("uncomparables" in rules) == (checker is default)
+
+    # Switch threads very often so the window between proselint setting and
+    # reading its shared settings is actually hit.
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        _run_in_threads(run, 8)
+    finally:
+        sys.setswitchinterval(interval)

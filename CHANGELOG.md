@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Proselint runs proselint's default checks (minus spacing after periods,
   which LaTeX normalizes); `Proselint(checks={...})` enables or disables
-  checks by path or prefix.
+  checks by path or prefix and rejects unknown names with `ValueError`.
 - **Whitelist:** proselint 0.16 renamed its checks (e.g. `uncomparables.misc`
   is now `uncomparables`), so whitelisted Proselint problems reappear once and
   need to be whitelisted again.
