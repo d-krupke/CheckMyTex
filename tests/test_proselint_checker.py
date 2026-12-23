@@ -6,9 +6,15 @@ the real proselint, so an API change upstream fails here instead of in
 production.
 """
 
+import contextlib
+import threading
+
 from checkmytex.finding import Proselint
 from checkmytex.latex_document.parser import LatexParser
 from flachtex import FileFinder
+from proselint.checks import __register__ as proselint_checks
+from proselint.registry import CheckRegistry
+from proselint.registry.checks import Check
 
 
 def _document(body: str):
@@ -19,9 +25,22 @@ def _document(body: str):
     return LatexParser(FileFinder(".", {"main.tex": source})).parse("main.tex")
 
 
-def _check(body: str):
+def _check(body: str, checker: Proselint | None = None):
     document = _document(body)
-    return document, list(Proselint().check(document))
+    return document, list((checker or Proselint()).check(document))
+
+
+@contextlib.contextmanager
+def _isolated_registry(*preloaded: Check):
+    """Run with proselint's process-wide registry holding only `preloaded`,
+    and restore its previous contents afterwards."""
+    checks = CheckRegistry().checks
+    saved = list(checks)
+    checks[:] = preloaded
+    try:
+        yield checks
+    finally:
+        checks[:] = saved
 
 
 def test_reports_uncomparable_with_exact_span():
@@ -49,6 +68,7 @@ def test_message_includes_replacement_when_available():
 
 
 def test_clean_text_has_no_problems():
+    """Plain technical prose must not produce false positives."""
     _, problems = _check("The algorithm runs in linear time.")
     assert problems == []
 
@@ -72,3 +92,54 @@ def test_spacing_after_period_is_ignored():
     """LaTeX normalizes whitespace, so spacing after a period is irrelevant."""
     _, problems = _check("First sentence.   Second sentence. Third one.  Fourth.")
     assert not [p for p in problems if "spacing" in p.rule]
+
+
+def test_checks_can_be_disabled_by_prefix():
+    """A prefix override turns off every check below it, even though
+    proselint's defaults name the same prefix (they must not win)."""
+    _, problems = _check(
+        "This is a very unique idea.", Proselint(checks={"uncomparables": False})
+    )
+    assert not [p for p in problems if p.rule.startswith("uncomparables")]
+
+
+def test_checks_can_be_enabled_by_override():
+    """Checks proselint disables by default (here: `restricted`) can be
+    switched on; overriding must also leave the LaTeX defaults in place."""
+    checker = Proselint(checks={"restricted.elementary": True})
+    _, problems = _check("The algorithm runs in linear time.", checker)
+    assert [p for p in problems if p.rule == "restricted.elementary"]
+    assert not [p for p in problems if "spacing" in p.rule]
+
+
+def test_registers_checks_into_a_registry_that_holds_other_checks():
+    """Another library may have put its own check into proselint's shared
+    registry; ours must still be added, exactly once."""
+    foreign = Check(check_type=lambda _text, _check: iter(()), path="foreign.check")
+    with _isolated_registry(foreign) as checks:
+        _, problems = _check("This is a very unique idea.")
+        assert [p for p in problems if p.rule.startswith("uncomparables")]
+        assert len(checks) == len(proselint_checks) + 1
+
+
+def test_concurrent_first_runs_register_checks_once():
+    """The web app runs analyses in worker threads. Several first runs at once
+    must not register proselint's checks more than once (which would report
+    every problem repeatedly for the rest of the process)."""
+    document = _document("This is a very unique idea.")
+    n_threads = 8
+    barrier = threading.Barrier(n_threads)
+    counts: list[int] = []
+
+    def run():
+        barrier.wait()
+        counts.append(len(list(Proselint().check(document))))
+
+    with _isolated_registry() as checks:
+        threads = [threading.Thread(target=run) for _ in range(n_threads)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len(checks) == len(proselint_checks)
+    assert len(set(counts)) == 1

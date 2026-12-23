@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Proselint checker works again with proselint 0.16, which removed
+  `proselint.tools.lint`; before, it failed in every analysis and reports
+  silently lacked Proselint results. proselint >= 0.16 is now required.
+
+### Changed
+- Proselint runs proselint's default checks (minus spacing after periods,
+  which LaTeX normalizes); `Proselint(checks={...})` enables or disables
+  checks by path or prefix.
+- **Whitelist:** proselint 0.16 renamed its checks (e.g. `uncomparables.misc`
+  is now `uncomparables`), so whitelisted Proselint problems reappear once and
+  need to be whitelisted again.
+
 ## [1.0.0] - 2025-11-18
 
 🎉 **First stable release!** CheckMyTex is now production-ready with comprehensive features, excellent test coverage, and a modern web interface.
