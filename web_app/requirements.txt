@@ -31,7 +31,7 @@ opentelemetry-api==1.46.2
 proselint==0.16.0
 pydantic==2.14.4
 pydantic_core==2.50.5
-Pygments==2.21.0
+Pygments==2.21.1
 pyspellchecker==0.9.1
 python-dotenv==1.2.4
 python-multipart==0.0.34
